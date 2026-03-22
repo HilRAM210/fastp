@@ -4,8 +4,10 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.modules.auth import schemas, services
+from app.modules.auth.dependencies import get_current_user
 from app.modules.users import schemas as user_schemas
 from app.modules.users import services as user_services
+from app.modules.users.models import User
 
 router = APIRouter(tags=["Authentication"], prefix="/auth")
 
@@ -32,7 +34,6 @@ def login(
     user = services.authenticate_user(
         db=db, email=user_credentials.username, password=user_credentials.password
     )
-
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -41,4 +42,30 @@ def login(
         )
 
     access_token = services.create_access_token(data={"user_id": user.id})
-    return {"access_token": access_token, "token_type": "bearer"}
+    refresh_token = services.create_refresh_token(db=db, user_id=user.id)
+    return {"access_token": access_token, "refresh_token": refresh_token, "token_type": "bearer"}
+
+
+@router.post("/refresh", response_model=schemas.Token)
+def refresh_token(payload: schemas.RefreshTokenRequest, db: Session = Depends(get_db)):
+    db_token = services.verify_refresh_token(db=db, token=payload.refresh_token)
+    if not db_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+        )
+
+    # Rotate: revoke old, issue new
+    services.revoke_refresh_token(db=db, token=payload.refresh_token)
+    access_token = services.create_access_token(data={"user_id": db_token.user_id})
+    new_refresh_token = services.create_refresh_token(db=db, user_id=db_token.user_id)
+    return {"access_token": access_token, "refresh_token": new_refresh_token, "token_type": "bearer"}
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+def logout(
+    payload: schemas.RefreshTokenRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    services.revoke_refresh_token(db=db, token=payload.refresh_token)
